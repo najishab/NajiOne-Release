@@ -327,7 +327,12 @@ jobs:
               older.sort(key=lambda r: version_key(strip_v(r["tag_name"])), reverse=True)
               older = older[: max(0, args.history)]
               if not older:
-                  die("no older version releases found; nothing to generate patches against")
+                  # The first version release of the repo has nothing older to patch against. That
+                  # is a normal state, not a failure: this release simply ships without patch
+                  # assets, and the app's "Patch update" row answers "no patch for this version"
+                  # while the full download carries everyone. The next release patches from this one.
+                  log(f"{to_tag} is the first version release; no older releases to patch against")
+                  return
               log("patch sources (newest first): " + ", ".join(strip_v(r["tag_name"]) for r in older))
 
               import bsdiff4  # imported late so --help works without the package
