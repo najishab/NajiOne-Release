@@ -1,0 +1,422 @@
+# ─────────────────────────────────────────────────────────────────────────────
+# آپدیت پچی — ورک‌فلو ریپوی ریلیز (najione-release)          -*- yaml -*-
+#
+# این فایل مخصوص ریپوی najishab/najione-release است، نه ریپوی سورس. برای فعال شدن
+# آپدیت پچی (گزینهٔ «آپدیت پچ» در تنظیمات › بروزرسانی نرم‌افزار برنامه) فقط کافی است
+# این فایل را در آن ریپو قرار دهید:
+#
+#   1. github.com/najishab/najione-release را باز کنید
+#   2. Add file › Create new file و مسیر: .github/workflows/generate-patches.yml
+#   3. کل محتوای همین فایل را در آن کپی کنید و commit بزنید
+#
+# از آن به بعد، هر وقت در آن ریپو یک ریلیز عمومی (غیر پیش‌نمایش) با APKها منتشر
+# شود، همین ورک‌فلو خودش اجرا می‌شود، از ریلیز(های) قبلی پچ‌های bsdiff می‌سازد و به‌عنوان
+# asset به همان ریلیز جدید اضافه می‌کند — دقیقاً همان چیزی که برنامه روی گوشی کاربر
+# منتظرش است:  patch-<from>-to-<to>-<abi>.bspatch
+#
+# هیچ secret یا تنظیم دیگری لازم نیست؛ GITHUB_TOKEN خودِ همان ریپو برای آپلود asset
+# کافی است. چند نکته:
+#
+#   ▸ ریلیز پیش‌نمایش (pre-release) مثل store-channel نادیده گرفته می‌شود؛ برنامه هم
+#     فقط ریلیز عمومی را می‌بیند، پس این دو هیچ‌وقت با هم اختلاف نظر پیدا نمی‌کنند.
+#   ▸ اگر هنگام publish شدن ریلیز، آپلود APKها هنوز تمام نشده باشد، ورک‌فلو تا چند
+#     دقیقه صبر می‌کند و بعد ادامه می‌دهد. با دکمهٔ Run workflow هم هر وقت خواستید
+#     قابل اجرای مجدد است (idempotent: پچ موجود دوباره ساخته نمی‌شود).
+#   ▸ ساختن هر پچ چند دقیقه طول می‌کشد (universal از همه سنگین‌تر است). نسخه‌های
+#     خیلی قدیمی‌تر که ریلیزشان حذف شده باشد پچ نمی‌گیرند؛ کاربرانشان مثل همیشه
+#     دانلود کامل می‌گیرند.
+#   ▸ این همان اسکریپتی است که در ریپوی سورس، در scripts/patches/generate_patches.py
+#     زندگی می‌کند؛ اینجا داخل همین فایل کپی شده تا این ریپو به ریپوی خصوصیِ سورس
+#     وابسته نباشد. اگر آن اسکریپت را عوض کردید، همین نسخهٔ داخلی را هم تازه کنید.
+# ─────────────────────────────────────────────────────────────────────────────
+
+name: Generate patch assets
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      history:
+        description: 'How many previous versions get patches'
+        required: false
+        default: '2'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: patch-generation
+  cancel-in-progress: false
+
+jobs:
+  patches:
+    name: Generate and upload patch assets
+    # pre-releases never become the app's "latest"; manual runs always pass
+    if: github.event_name != 'release' || !github.event.release.prerelease
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+
+    steps:
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install bsdiff4
+        run: python -m pip install --disable-pip-version-check bsdiff4
+
+      - name: Generate and upload patch assets
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          cat > /tmp/generate_patches.py <<'PY'
+          #!/usr/bin/env python3
+          """Generate bsdiff patch assets between the releases of najishab/najione-release.
+
+          This is the server side of the app's "Patch update" row (Settings > Software update):
+          the phone downloads only the delta and rebuilds the new APK from the installed one, so
+          instead of ~180 MB it fetches only what actually changed, the way Google Play does.
+
+          What it does, in order:
+
+            1. Reads the repo's latest public release -- the very same `/releases/latest` the app
+               reads, so the two can never disagree about what "the latest version" is.
+            2. Collects the previous public releases whose tag is a version (v1.2.0, 1.1.9, ...;
+               "store-channel" and friends do not look like versions and are skipped) and takes the
+               newest `--history` of them.
+            3. For every (previous release, ABI) pair where both releases carry an APK for that
+               ABI, writes `patch-<from>-to-<to>-<abi>.bspatch` with bsdiff -- that exact name is
+               the contract with UpdateChecker.pickPatchAsset -- and proves the patch by applying
+               it and comparing SHA-256 with the new APK's own digest.
+            4. Uploads the patch to the LATEST release's assets with the token (never creates or
+               edits the release itself, so `releases/latest` and its notes stay untouched).
+
+          Everything is idempotent: an asset with the target name already there means "done", and
+          downloaded APKs are kept in --workdir between runs.
+
+          Requires: pip install bsdiff4   (verified with 1.2.x; gcc needed only for source builds)
+
+          Usage:
+            python generate_patches.py --repo najishab/najione-release --history 2 \
+                --workdir /tmp/patch-work [--upload] [--token TOKEN]
+
+          The token may also come from GITHUB_TOKEN. It is only REQUIRED for --upload; reads of a
+          public repo work without it (and stay under the rate limit when it is provided).
+          """
+
+          import argparse
+          import hashlib
+          import json
+          import os
+          import re
+          import sys
+          import time
+          import urllib.error
+          import urllib.request
+
+          API = "https://api.github.com"
+          UPLOADS = "https://uploads.github.com"
+
+          # A tag that names a version. "store-channel" and other channel tags fail this and are
+          # ignored; a leading "v" is tolerated because the app strips it too when it compares.
+          VERSION_TAG = re.compile(r"^v?(\d+(?:\.\d+)+.*)$")
+          # najione-1.2.0-arm64-v8a-release.apk (and, defensively, without the -release part)
+          APK_ASSET = re.compile(r"^najione-[^-]+-(arm64-v8a|armeabi-v7a|universal)-(?:release\.)?apk$")
+
+
+          def log(msg: str) -> None:
+              print(f"[patch-gen] {msg}", flush=True)
+
+
+          def die(msg: str) -> None:
+              print(f"[patch-gen] ERROR: {msg}", file=sys.stderr, flush=True)
+              sys.exit(1)
+
+
+          def api_url(path: str) -> str:
+              return f"{API}/repos/{path}"
+
+
+          def gh_request(url: str, token: str, accept: str = "application/vnd.github+json", data=None, method: str = None):
+              """One GitHub request. Passes the token when we have one (reads: rate limit; writes: required)."""
+              headers = {
+                  "Accept": accept,
+                  "User-Agent": "najione-patch-generator",
+                  "X-GitHub-Api-Version": "2022-11-28",
+              }
+              if token:
+                  headers["Authorization"] = f"Bearer {token}"
+              req = urllib.request.Request(url, headers=headers, data=data, method=method)
+              with urllib.request.urlopen(req, timeout=120) as r:
+                  body = r.read()
+                  return json.loads(body) if body else {}
+
+
+          def gh_download(url: str, dest: str, token: str, expected_size: int, expected_sha256: str) -> None:
+              """Download a release asset to dest, resuming nothing but verifying everything.
+
+              GitHub asset URLs redirect to storage; the token is deliberately NOT sent on the
+              redirected hop (public repo, and urllib would carry the header across hosts).
+              """
+              if os.path.exists(dest):
+                  if not file_ok(dest, expected_size, expected_sha256):
+                      log(f"cached {os.path.basename(dest)} failed verification; redownloading")
+                      os.remove(dest)
+                  else:
+                      log(f"cached {os.path.basename(dest)} is good")
+                      return
+              tmp = dest + ".part"
+              req = urllib.request.Request(url, headers={"User-Agent": "najione-patch-generator"})
+              with urllib.request.urlopen(req, timeout=600) as r, open(tmp, "wb") as f:
+                  while True:
+                      chunk = r.read(1 << 20)
+                      if not chunk:
+                          break
+                      f.write(chunk)
+              os.replace(tmp, dest)
+              if not file_ok(dest, expected_size, expected_sha256):
+                  os.remove(dest)
+                  die(f"downloaded {os.path.basename(dest)} does not match its size/digest")
+
+
+          def file_ok(path: str, expected_size: int, expected_sha256: str) -> bool:
+              if not os.path.exists(path):
+                  return False
+              if expected_size and os.path.getsize(path) != expected_size:
+                  return False
+              if expected_sha256 and sha256(path) != expected_sha256.lower():
+                  return False
+              if os.path.getsize(path) <= 0:
+                  return False
+              return True
+
+
+          def sha256(path: str) -> str:
+              h = hashlib.sha256()
+              with open(path, "rb") as f:
+                  while True:
+                      chunk = f.read(1 << 20)
+                      if not chunk:
+                          break
+                      h.update(chunk)
+              return h.hexdigest()
+
+
+          def version_key(tag: str):
+              """Dotted-numeric compare, the same shape as UpdateChecker.isNewer."""
+              parts = re.split(r"[.+-]", tag)
+              return tuple(int(p) if p.isdigit() else 0 for p in parts)
+
+
+          def strip_v(tag: str) -> str:
+              return tag[1:] if tag.startswith("v") else tag
+
+
+          def load_releases(repo: str, token: str) -> list:
+              """Up to 300 releases, newest first as GitHub sorts them."""
+              releases = []
+              for page in (1, 2, 3):
+                  data = gh_request(f"{api_url(repo)}/releases?per_page=100&page={page}", token)
+                  if not isinstance(data, list):
+                      die(f"unexpected /releases answer: {str(data)[:200]}")
+                  releases.extend(data)
+                  if len(data) < 100:
+                      break
+              return releases
+
+
+          def apk_assets(release: dict) -> dict:
+              """name -> (url, size, sha256|None) for the APKs of a release, keyed by ABI.
+
+              The ABI comes from the filename, and from the regex group rather than a split on
+              "-" -- the ABIs themselves contain dashes ("arm64-v8a"), so a naive split would
+              hand back "v8a".
+              """
+              out = {}
+              for a in release.get("assets", []):
+                  name = a.get("name", "")
+                  m = APK_ASSET.match(name)
+                  if m:
+                      digest = (a.get("digest") or "").removeprefix("sha256:") or None
+                      out[m.group(1)] = (a["browser_download_url"], a.get("size", 0), digest)
+              return out
+
+
+          def wait_for_apks(repo: str, token: str, minutes: int) -> dict:
+              """Wait for the latest release to carry APK assets (uploads may lag the publish)."""
+              deadline = time.time() + minutes * 60
+              while True:
+                  rel = gh_request(f"{api_url(repo)}/releases/latest", token)
+                  apks = apk_assets(rel)
+                  if apks:
+                      return rel
+                  if time.time() >= deadline:
+                      die("the latest release has no APK assets; add them and run again")
+                  log(f"no APK assets on the latest release yet; waiting ({minutes} min budget)")
+                  time.sleep(30)
+
+
+          def upload_asset(repo: str, release: dict, token: str, path: str) -> None:
+              name = os.path.basename(path)
+              url = f"{UPLOADS}/repos/{repo}/releases/{release['id']}/assets?name={name}"
+              data = open(path, "rb").read()
+              req = urllib.request.Request(
+                  url,
+                  data=data,
+                  method="POST",
+                  headers={
+                      "Authorization": f"Bearer {token}",
+                      "Content-Type": "application/octet-stream",
+                      "User-Agent": "najione-patch-generator",
+                      "Accept": "application/vnd.github+json",
+                  },
+              )
+              try:
+                  with urllib.request.urlopen(req, timeout=300) as r:
+                      log(f"uploaded {name} ({len(data) / 1e6:.1f} MB, HTTP {r.status})")
+              except urllib.error.HTTPError as e:
+                  die(f"upload of {name} failed: HTTP {e.code} {e.read().decode('utf-8', 'replace')[:200]}")
+
+
+          def main() -> None:
+              ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+              ap.add_argument("--repo", default="najishab/najione-release")
+              ap.add_argument("--history", type=int, default=2, help="how many previous releases get patches (default 2)")
+              ap.add_argument("--abis", default="arm64-v8a,armeabi-v7a,universal",
+                              help="comma-separated ABIs to build patches for (default: all three)")
+              ap.add_argument("--workdir", default="patch-work")
+              ap.add_argument("--upload", action="store_true", help="upload the patches as assets of the latest release")
+              ap.add_argument("--token", default=os.environ.get("GITHUB_TOKEN", ""), help="GitHub token; GITHUB_TOKEN env is used by default")
+              ap.add_argument("--wait-for-assets", type=float, default=0, help="minutes to wait for APK assets to appear")
+              args = ap.parse_args()
+
+              if args.upload and not args.token:
+                  die("--upload needs a token: --token or the GITHUB_TOKEN env (the GITHUB_TOKEN of this repo cannot write another repo; use a PAT with Contents:read/write on the release repo)")
+
+              os.makedirs(args.workdir, exist_ok=True)
+              token = args.token.strip()
+
+              if args.wait_for_assets > 0:
+                  target = wait_for_apks(args.repo, token, int(args.wait_for_assets) + 1)
+              else:
+                  target = gh_request(f"{api_url(args.repo)}/releases/latest", token)
+
+              to_tag = strip_v(target.get("tag_name", ""))
+              if not to_tag or not VERSION_TAG.match(target.get("tag_name", "")):
+                  die(f"the latest release tag {target.get('tag_name')!r} does not name a version")
+              to_apks = apk_assets(target)
+              if not to_apks:
+                  die("the latest release carries no APK assets; publish it with the APKs and run again")
+              wanted_abis = {a.strip() for a in args.abis.split(",") if a.strip()}
+              to_apks = {abi: v for abi, v in to_apks.items() if abi in wanted_abis}
+              existing = {a.get("name", "") for a in target.get("assets", [])}
+              log(f"target release: {to_tag} with ABIs {', '.join(sorted(to_apks))} (id {target['id']})")
+
+              # Previous public version releases, newest first, strictly older than the target.
+              older = []
+              for rel in load_releases(args.repo, token):
+                  tag = rel.get("tag_name", "")
+                  if rel.get("draft") or rel.get("prerelease") or tag == target.get("tag_name"):
+                      continue
+                  if not VERSION_TAG.match(tag):
+                      continue
+                  if version_key(strip_v(tag)) < version_key(to_tag):
+                      older.append(rel)
+              older.sort(key=lambda r: version_key(strip_v(r["tag_name"])), reverse=True)
+              older = older[: max(0, args.history)]
+              if not older:
+                  die("no older version releases found; nothing to generate patches against")
+              log("patch sources (newest first): " + ", ".join(strip_v(r["tag_name"]) for r in older))
+
+              import bsdiff4  # imported late so --help works without the package
+
+              rows = []
+              for rel in older:
+                  from_tag = strip_v(rel["tag_name"])
+                  from_apks = apk_assets(rel)
+                  for abi in sorted(to_apks):
+                      name = f"patch-{from_tag}-to-{to_tag}-{abi}.bspatch"
+                      if name in existing:
+                          log(f"{name} already on the release; skipping")
+                          continue
+                      if abi not in from_apks:
+                          log(f"{abi} missing on {from_tag}; no patch for that ABI")
+                          continue
+                      old_path = os.path.join(args.workdir, f"najione-{from_tag}-{abi}.apk")
+                      new_path = os.path.join(args.workdir, f"najione-{to_tag}-{abi}.apk")
+                      gh_download(from_apks[abi][0], old_path, token, from_apks[abi][1], from_apks[abi][2])
+                      gh_download(to_apks[abi][0], new_path, token, to_apks[abi][1], to_apks[abi][2])
+
+                      # The APK of the target release is the file the app will verify against, so its
+                      # digest must come from the release itself, not from what we happen to download.
+                      expected = to_apks[abi][2]
+                      if expected and sha256(new_path) != expected.lower():
+                          die(f"the downloaded {abi} APK of {to_tag} does not match its release digest")
+
+                      patch_path = os.path.join(args.workdir, name)
+                      log(f"bsdiff {from_tag} -> {to_tag} ({abi}) ...")
+                      t0 = time.time()
+                      if hasattr(bsdiff4, "file_diff"):
+                          bsdiff4.file_diff(old_path, new_path, patch_path)
+                      else:  # older bsdiff4 without the file API
+                          with open(old_path, "rb") as f:
+                              old = f.read()
+                          with open(new_path, "rb") as f:
+                              new = f.read()
+                          patch = bsdiff4.diff(old, new)
+                          with open(patch_path, "wb") as f:
+                              f.write(patch)
+                          del old, new, patch
+
+                      # Prove the patch: apply it to the old APK and compare digests with the new one.
+                      check_path = patch_path + ".check"
+                      if hasattr(bsdiff4, "file_patch"):
+                          bsdiff4.file_patch(old_path, check_path, patch_path)
+                      else:
+                          with open(old_path, "rb") as f:
+                              old = f.read()
+                          with open(patch_path, "rb") as f:
+                              pb = f.read()
+                          rebuilt = bsdiff4.patch(old, pb)
+                          with open(check_path, "wb") as f:
+                              f.write(rebuilt)
+                      ok = sha256(check_path) == sha256(new_path)
+                      os.remove(check_path)
+                      if not ok:
+                          die(f"{name}: round-trip check failed -- the patch does not rebuild the new APK")
+
+                      patch_size = os.path.getsize(patch_path)
+                      full_size = os.path.getsize(new_path)
+                      rows.append((name, patch_size, full_size, time.time() - t0))
+                      if patch_size >= full_size:
+                          log(f"{name}: patch is not smaller than the APK ({patch_size} >= {full_size}); not uploading")
+                          continue
+                      if args.upload:
+                          upload_asset(args.repo, target, token, patch_path)
+
+              print()
+              log("summary")
+              for name, patch_size, full_size, secs in rows:
+                  pct = 100.0 * patch_size / full_size if full_size else 0
+                  log(f"  {name}: {patch_size / 1e6:.1f} MB vs {full_size / 1e6:.1f} MB ({pct:.0f}%), {secs:.0f}s")
+              if not rows:
+                  log("nothing to do: every patch was already on the release")
+              if rows and not args.upload:
+                  log("dry run: files are in " + args.workdir + "; pass --upload to attach them to the release")
+
+
+          if __name__ == "__main__":
+              try:
+                  main()
+              except urllib.error.HTTPError as e:
+                  body = e.read().decode("utf-8", "replace")[:300] if hasattr(e, "read") else ""
+                  die(f"GitHub answered HTTP {e.code}: {body}")
+          PY
+          python /tmp/generate_patches.py \
+            --repo najishab/najione-release \
+            --history "${{ inputs.history || '2' }}" \
+            --workdir "$RUNNER_TEMP/patch-work" \
+            --upload \
+            --wait-for-assets 3
